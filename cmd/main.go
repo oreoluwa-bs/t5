@@ -30,7 +30,6 @@ func main() {
 		w.Write([]byte("hello"))
 	})
 
-	// oh := handlers.NewObject(l)
 	cord := coordinator.NewCordinator(*addr, peersList)
 
 	mux.Handle("/object/{key}", cord)
