@@ -2,18 +2,26 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
-	"github.com/oreoluwa-bs/t5/handlers"
+	"github.com/oreoluwa-bs/t5/coordinator"
 )
 
 func main() {
+	addr := flag.String("addr", ":8000", "port")
+	peersStr := flag.String("peers", ":8001,:8002", "list of peers")
+	flag.Parse()
+
+	peersList := strings.Split(*peersStr, ",")
+
 	l := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{}))
 	mux := http.NewServeMux()
 
@@ -22,11 +30,13 @@ func main() {
 		w.Write([]byte("hello"))
 	})
 
-	oh := handlers.NewObject(l)
-	mux.Handle("/object/{key}", oh)
+	// oh := handlers.NewObject(l)
+	cord := coordinator.NewCordinator(*addr, peersList)
+
+	mux.Handle("/object/{key}", cord)
 
 	s := http.Server{
-		Addr:         ":8000",
+		Addr:         *addr,
 		Handler:      mux,
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 10 * time.Second,

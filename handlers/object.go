@@ -49,18 +49,15 @@ func (o *Object) getObject(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	o.l.Info("object requested", "key", key)
 
-	finalPath := filepath.Join(UPLOAD_DIR, key)
-
-	if _, err := os.Stat(finalPath); os.IsNotExist(err) {
+	finalPath, m, err := GetFromDisk(UPLOAD_DIR, key)
+	if err != nil {
 		http.Error(w, "File not found", http.StatusNotFound)
 		return
 	}
 
-	if m, err := readMeta(finalPath); err == nil {
-		w.Header().Set("ETag", fmt.Sprintf(`"%s"`, m.SHA256))
-		if m.ContentType != "" {
-			w.Header().Set("Content-Type", m.ContentType)
-		}
+	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, m.SHA256))
+	if m.ContentType != "" {
+		w.Header().Set("Content-Type", m.ContentType)
 	}
 
 	http.ServeFile(w, r, finalPath)
@@ -78,26 +75,13 @@ func (o *Object) putObject(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body.Close()
 
-	if err := os.MkdirAll(UPLOAD_DIR, 0755); err != nil {
+	hash, err := SaveToDisk(UPLOAD_DIR, key, body, r.Header.Get("Content-Type"))
+	if err != nil {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
-	dstPath := filepath.Join(UPLOAD_DIR, key)
 
-	h := sha256.Sum256(body)
-	etag := hex.EncodeToString(h[:])
-
-	if err := os.WriteFile(dstPath, body, 0644); err != nil {
-		http.Error(w, "Failed to save file", http.StatusInternalServerError)
-		return
-	}
-
-	writeMeta(dstPath, objectMeta{
-		SHA256:      etag,
-		ContentType: r.Header.Get("Content-Type"),
-	})
-
-	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, etag))
+	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, hash))
 	w.WriteHeader(http.StatusCreated)
 	w.Write([]byte("Object: " + key))
 }
@@ -106,9 +90,7 @@ func (o *Object) deleteObject(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	o.l.Info("object delete", "key", key)
 
-	dstPath := filepath.Join(UPLOAD_DIR, key)
-
-	if err := os.Remove(dstPath); os.IsNotExist(err) {
+	if err := DeleteFromDisk(UPLOAD_DIR, key); os.IsNotExist(err) {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	} else if err != nil {
@@ -116,9 +98,56 @@ func (o *Object) deleteObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func GetFromDisk(basePath, key string) (path string, hash objectMeta, err error) {
+	finalPath := filepath.Join(UPLOAD_DIR, key)
+
+	if _, err := os.Stat(finalPath); err != nil {
+		return "", objectMeta{}, err
+	}
+
+	m, err := readMeta(finalPath)
+	if err == nil {
+		return "", objectMeta{}, err
+	}
+
+	return finalPath, m, err
+}
+
+func SaveToDisk(basePath, key string, body []byte, contentType string) (string, error) {
+
+	if err := os.MkdirAll(basePath, 0755); err != nil {
+		return "", err
+	}
+	dstPath := filepath.Join(basePath, key)
+
+	h := sha256.Sum256(body)
+	hash := hex.EncodeToString(h[:])
+
+	if err := os.WriteFile(dstPath, body, 0644); err != nil {
+		return "", err
+	}
+
+	writeMeta(dstPath, objectMeta{
+		SHA256:      hash,
+		ContentType: contentType,
+	})
+
+	return hash, nil
+}
+
+func DeleteFromDisk(basePath, key string) error {
+	dstPath := filepath.Join(basePath, key)
+
+	if err := os.Remove(dstPath); err != nil {
+		return err
+	}
+
 	deleteMeta(dstPath)
 
-	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 type objectMeta struct {
