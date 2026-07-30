@@ -4,3 +4,6 @@ test.png
 
 
 articles/
+
+
+*.ignore.*

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/oreoluwa-bs/t5/handlers"
+	"github.com/oreoluwa-bs/t5/object"
 )
 
 type Coordinator struct {
@@ -35,7 +35,7 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 
 	if r.Method == http.MethodGet {
-		finalPath, m, err := handlers.GetFromDisk(basePath, key)
+		finalPath, m, err := object.GetFromDisk(basePath, key)
 		if err != nil {
 			http.Error(w, "File not found", http.StatusNotFound)
 			return
@@ -59,11 +59,11 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer r.Body.Close()
 
 		if r.Header.Get("X-Forwarded") == "true" {
-			handlers.SaveToDisk(basePath, key, body, r.Header.Get("Content-Type"))
+			object.SaveToDisk(basePath, key, body, r.Header.Get("Content-Type"))
 			w.WriteHeader(http.StatusCreated)
 			return
 		}
-		if _, err := handlers.SaveToDisk(basePath, key, body, r.Header.Get("Content-Type")); err != nil {
+		if _, err := object.SaveToDisk(basePath, key, body, r.Header.Get("Content-Type")); err != nil {
 			http.Error(w, "failed to save", http.StatusInternalServerError)
 			return
 		}
@@ -126,12 +126,12 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer r.Body.Close()
 
 		if r.Header.Get("X-Forwarded") == "true" {
-			handlers.DeleteFromDisk(basePath, key)
+			object.DeleteFromDisk(basePath, key)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 
-		if err := handlers.DeleteFromDisk(basePath, key); err != nil {
+		if err := object.DeleteFromDisk(basePath, key); err != nil {
 			http.Error(w, "failed to delete", http.StatusInternalServerError)
 			return
 		}
