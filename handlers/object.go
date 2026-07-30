@@ -102,7 +102,7 @@ func (o *Object) deleteObject(w http.ResponseWriter, r *http.Request) {
 }
 
 func GetFromDisk(basePath, key string) (path string, hash objectMeta, err error) {
-	finalPath := filepath.Join(UPLOAD_DIR, key)
+	finalPath := filepath.Join(basePath, key)
 
 	if _, err := os.Stat(finalPath); err != nil {
 		return "", objectMeta{}, err
