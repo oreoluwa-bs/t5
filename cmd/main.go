@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/hashicorp/raft"
+	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 	"github.com/oreoluwa-bs/t5/coordinator"
 	"github.com/oreoluwa-bs/t5/object"
 	"github.com/oreoluwa-bs/t5/raftism"
@@ -27,6 +29,8 @@ func main() {
 	raftPort := flag.String("raft-port", ":9001", "raft transport port")
 	flag.Parse()
 
+	adr := *addr
+	basePath := "./uploads/" + adr[1:]
 	peersList := strings.Split(*peersStr, ",")
 	raftPeersList := strings.Split(*raftPeersStr, ",")
 
@@ -34,9 +38,25 @@ func main() {
 	raftConfig := raft.DefaultConfig()
 	raftConfig.LocalID = raft.ServerID("127.0.0.1" + *raftPort)
 
-	raftLogStore := raft.NewInmemStore()
-	raftStableStore := raft.NewInmemStore()
-	raftSnapshotStore := raft.NewInmemSnapshotStore()
+	raftDir := filepath.Join("uploads", adr[1:], "raft")
+	if err := os.MkdirAll(raftDir, 0755); err != nil {
+		log.Fatal(err)
+	}
+
+	raftLogStore, err := raftboltdb.NewBoltStore(filepath.Join(raftDir, "raft.bolt"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	raftStableStore, err := raftboltdb.NewBoltStore(filepath.Join(raftDir, "stable.bolt"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	raftSnapshotStore, err := raft.NewFileSnapshotStore(filepath.Join(raftDir, "snapshots"), 2, os.Stderr)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	raftTransport, err := raft.NewTCPTransport("127.0.0.1"+*raftPort, nil, 3, time.Second, os.Stderr)
 	if err != nil {
@@ -60,7 +80,10 @@ func main() {
 		})
 
 	}
-	raftNode.BootstrapCluster(raftConfiguration)
+	hasState, _ := raft.HasExistingState(raftLogStore, raftStableStore, raftSnapshotStore)
+	if !hasState {
+		raftNode.BootstrapCluster(raftConfiguration)
+	}
 
 	l := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{}))
 	mux := http.NewServeMux()
@@ -78,8 +101,6 @@ func main() {
 		peerListServes = append(peerListServes, httpPeer)
 	}
 
-	adr := *addr
-	basePath := "./uploads/" + adr[1:]
 	objs := object.NewDiskStore(basePath)
 	cord := coordinator.NewCordinator(*addr, objFsm, raftNode, objs, peerListServes)
 
