@@ -99,33 +99,7 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		totalNodes := 1 + len(c.peerHttp)
 		quorum := (totalNodes / 2) + 1
-		successful := 1
-		locations := []string{
-			c.addr,
-		}
-
-		for _, peer := range c.peerHttp {
-			req, err := http.NewRequest(http.MethodPut, peer+"/internal/object/"+rec.ObjectID, bytes.NewReader(body))
-			if err != nil {
-				continue
-			}
-
-			req.Header.Set("X-Storage-Internal", "true")
-
-			resp, err := c.client.Do(req)
-			if err != nil {
-				continue
-			}
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-
-			if resp.StatusCode == http.StatusCreated {
-				successful++
-				locations = append(locations, peer)
-			}
-
-		}
-
+		locations, successful := c.replicate(http.MethodPut, rec.ObjectID, body, http.StatusCreated)
 		if successful < quorum {
 			http.Error(w, "could not upload object", http.StatusServiceUnavailable)
 			return
@@ -187,13 +161,12 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		cmd := raftism.Command{
-			Op:               "delete",
-			ObjectID:         m.ObjectID,
-			ObjectKey:        key,
-			ContentType:      m.ContentType,
-			Checksum:         m.Checksum,
-			Size:             m.Size,
-			ReplicaLocations: []string{},
+			Op:          "delete",
+			ObjectID:    m.ObjectID,
+			ObjectKey:   key,
+			ContentType: m.ContentType,
+			Checksum:    m.Checksum,
+			Size:        m.Size,
 		}
 
 		dcmd, err := raftism.Encode(cmd)
@@ -215,32 +188,7 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		totalNodes := 1 + len(c.peerHttp)
 		quorum := (totalNodes / 2) + 1
-		successful := 1
-		locations := []string{
-			c.addr,
-		}
-
-		for _, peer := range c.peerHttp {
-			req, err := http.NewRequest(http.MethodDelete, peer+"/internal/object/"+m.ObjectID, bytes.NewReader(body))
-			if err != nil {
-				continue
-			}
-
-			req.Header.Set("X-Storage-Internal", "true")
-
-			resp, err := c.client.Do(req)
-			if err != nil {
-				continue
-			}
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-
-			if resp.StatusCode == http.StatusNoContent {
-				successful++
-				locations = append(locations, peer)
-			}
-		}
-
+		_, successful := c.replicate(http.MethodDelete, m.ObjectID, body, http.StatusNoContent)
 		if successful < quorum {
 			http.Error(w, "could not upload object", http.StatusServiceUnavailable)
 			return
@@ -251,6 +199,52 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Error(w, "Unsupported Method", http.StatusMethodNotAllowed)
+}
+
+func (c *Coordinator) replicate(method, objectID string, body []byte, expectedStatusCode int) ([]string, int) {
+	type result struct {
+		peer    string
+		success bool
+	}
+
+	results := make(chan result, len(c.peerHttp))
+
+	for _, peer := range c.peerHttp {
+		go func(peer string) {
+			req, err := http.NewRequest(method, peer+"/internal/object/"+objectID, bytes.NewReader(body))
+			if err != nil {
+				results <- result{peer, false}
+				return
+			}
+			req.Header.Set("X-Storage-Internal", "true")
+
+			resp, err := c.client.Do(req)
+			if err != nil {
+				results <- result{peer, false}
+				return
+			}
+
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+
+			results <- result{peer, resp.StatusCode == expectedStatusCode}
+		}(peer)
+	}
+
+	successful := 1
+	locations := []string{
+		c.addr,
+	}
+
+	for range c.peerHttp { // read exactly one result per peer
+		r := <-results
+		if r.success {
+			successful++
+			locations = append(locations, r.peer)
+		}
+	}
+
+	return locations, successful
 }
 
 func (c *Coordinator) proxyToLeader(w http.ResponseWriter, method, leaderRaft, key string, body []byte, contentType string) {
