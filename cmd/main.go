@@ -107,6 +107,22 @@ func main() {
 	mux.Handle("/object/{key}", cord)
 	mux.Handle("/internal/object/{objectID}", cord.Internal())
 
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+
+		for range ticker.C {
+			// Only sweep when the FSM is caught up with the log,
+			// otherwise live objects could be deleted.
+			if raftNode.AppliedIndex() != raftNode.CommitIndex() {
+				continue
+			}
+			if err := cord.GC(); err != nil {
+				l.Error("garbage collection failed", "error", err)
+			}
+		}
+	}()
+
 	s := http.Server{
 		Addr:         *addr,
 		Handler:      mux,

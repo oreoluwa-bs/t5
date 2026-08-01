@@ -100,6 +100,19 @@ func (f *ObjectFSM) GetMetadata(objectKey string) (Metadata, bool) {
 	return m, ok
 }
 
+// ReferencedIDs returns the set of object IDs referenced by metadata.
+// Used by garbage collection to find unreferenced files.
+func (f *ObjectFSM) ReferencedIDs() map[string]struct{} {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+
+	ids := make(map[string]struct{}, len(f.objects))
+	for _, m := range f.objects {
+		ids[m.ObjectID] = struct{}{}
+	}
+	return ids
+}
+
 func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) error {
 	err := func() error {
 		// Serialize data (JSON, Protocol Buffers, or Gob)

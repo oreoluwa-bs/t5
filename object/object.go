@@ -3,10 +3,14 @@ package object
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
+
+var ErrInvalidObjectID = errors.New("invalid object id")
 
 type Receipt struct {
 	ObjectID string
@@ -17,8 +21,9 @@ type Receipt struct {
 type Store interface {
 	Put(reader io.Reader) (Receipt, error)
 	Open(objectID string) (io.ReadCloser, error)
-	Delete(ObjectID string) error
-	Exists(ObjectID string) bool
+	Delete(objectID string) error
+	Exists(objectID string) bool
+	List() ([]string, error)
 }
 
 type DiskStore struct {
@@ -29,8 +34,27 @@ func NewDiskStore(basePath string) *DiskStore {
 	return &DiskStore{basePath: basePath}
 }
 
-func (d *DiskStore) Open(ObjectID string) (io.ReadCloser, error) {
-	finalPath := d.objectPath(ObjectID)
+// IsValidObjectID reports whether id is a safe object identifier.
+// Object IDs are SHA-256 hex digests: exactly 64 lowercase hex chars.
+// Anything else must never reach the filesystem.
+func IsValidObjectID(id string) bool {
+	if len(id) != sha256.Size*2 {
+		return false
+	}
+	for _, c := range id {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *DiskStore) Open(objectID string) (io.ReadCloser, error) {
+	if !IsValidObjectID(objectID) {
+		return nil, ErrInvalidObjectID
+	}
+
+	finalPath := d.objectPath(objectID)
 
 	file, err := os.Open(finalPath)
 	if err != nil {
@@ -90,8 +114,12 @@ func (d *DiskStore) Put(reader io.Reader) (Receipt, error) {
 	return receipt, nil
 }
 
-func (d *DiskStore) Delete(ObjectID string) error {
-	finalPath := d.objectPath(ObjectID)
+func (d *DiskStore) Delete(objectID string) error {
+	if !IsValidObjectID(objectID) {
+		return ErrInvalidObjectID
+	}
+
+	finalPath := d.objectPath(objectID)
 
 	if _, err := os.Stat(finalPath); err != nil {
 		return err
@@ -100,8 +128,12 @@ func (d *DiskStore) Delete(ObjectID string) error {
 	return os.Remove(finalPath)
 }
 
-func (d *DiskStore) Exists(ObjectID string) bool {
-	finalPath := d.objectPath(ObjectID)
+func (d *DiskStore) Exists(objectID string) bool {
+	if !IsValidObjectID(objectID) {
+		return false
+	}
+
+	finalPath := d.objectPath(objectID)
 	if _, err := os.Stat(finalPath); err != nil {
 		return false
 	}
@@ -109,8 +141,27 @@ func (d *DiskStore) Exists(ObjectID string) bool {
 	return true
 }
 
-func (d *DiskStore) objectPath(ObjectID string) string {
-	return filepath.Join(d.basePath, "objects", ObjectID)
+// List returns the object IDs stored on disk. Used by garbage collection.
+func (d *DiskStore) List() ([]string, error) {
+	objectsDir := filepath.Join(d.basePath, "objects")
+
+	entries, err := os.ReadDir(objectsDir)
+	if err != nil {
+		return nil, err
+	}
+
+	var ids []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		ids = append(ids, e.Name())
+	}
+	return ids, nil
+}
+
+func (d *DiskStore) objectPath(objectID string) string {
+	return filepath.Join(d.basePath, "objects", objectID)
 }
 
 func GetObjectHash(body []byte) string {

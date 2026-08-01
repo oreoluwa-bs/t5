@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -132,6 +133,7 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		quorum := (totalNodes / 2) + 1
 		locations, successful := c.replicate(http.MethodPut, rec.ObjectID, body, http.StatusCreated)
 		if successful < quorum {
+			c.store.Delete(rec.ObjectID)
 			http.Error(w, "could not upload object", http.StatusServiceUnavailable)
 			return
 		}
@@ -148,12 +150,14 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		dcmd, err := raftism.Encode(cmd)
 		if err != nil {
+			c.store.Delete(rec.ObjectID)
 			http.Error(w, "encoding failed", http.StatusInternalServerError)
 			return
 		}
 
 		future := c.rft.Apply(dcmd, 10*time.Second)
 		if err := future.Error(); err != nil {
+			c.store.Delete(rec.ObjectID)
 			http.Error(w, "consensus failed", http.StatusServiceUnavailable)
 			return
 		}
@@ -285,7 +289,7 @@ func (c *Coordinator) proxyToLeader(w http.ResponseWriter, method, leaderRaft, k
 		return
 	}
 
-	url := fmt.Sprintf("%s/object/%s", leaderHTTP, key)
+	url := fmt.Sprintf("%s/object/%s", leaderHTTP, url.PathEscape(key))
 	req, err := http.NewRequest(method, url, bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, "proxy request failed", http.StatusInternalServerError)
@@ -347,6 +351,11 @@ func (c *Coordinator) Internal() http.Handler {
 func (c *Coordinator) internalGet(w http.ResponseWriter, r *http.Request) {
 	objectID := r.PathValue("objectID")
 
+	if !object.IsValidObjectID(objectID) {
+		http.Error(w, "invalid object id", http.StatusBadRequest)
+		return
+	}
+
 	isStorage := r.Header.Get("X-Storage-Internal") == "true"
 	if !isStorage {
 		http.Error(w, "not authorized", http.StatusUnauthorized)
@@ -355,7 +364,7 @@ func (c *Coordinator) internalGet(w http.ResponseWriter, r *http.Request) {
 
 	f, err := c.store.Open(objectID)
 	if err != nil {
-		http.Error(w, "not found", 404)
+		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 	defer f.Close()
@@ -366,6 +375,11 @@ func (c *Coordinator) internalGet(w http.ResponseWriter, r *http.Request) {
 
 func (c *Coordinator) internalPut(w http.ResponseWriter, r *http.Request) {
 	objectID := r.PathValue("objectID")
+
+	if !object.IsValidObjectID(objectID) {
+		http.Error(w, "invalid object id", http.StatusBadRequest)
+		return
+	}
 
 	isStorage := r.Header.Get("X-Storage-Internal") == "true"
 	if !isStorage {
@@ -395,6 +409,11 @@ func (c *Coordinator) internalPut(w http.ResponseWriter, r *http.Request) {
 func (c *Coordinator) InternalDelete(w http.ResponseWriter, r *http.Request) {
 	objectID := r.PathValue("objectID")
 
+	if !object.IsValidObjectID(objectID) {
+		http.Error(w, "invalid object id", http.StatusBadRequest)
+		return
+	}
+
 	isStorage := r.Header.Get("X-Storage-Internal") == "true"
 	if !isStorage {
 		http.Error(w, "not authorized", http.StatusUnauthorized)
@@ -411,4 +430,27 @@ func (c *Coordinator) InternalDelete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 	w.Write([]byte("Object: " + objectID))
 	return
+}
+
+// GC deletes locally stored object bytes that no metadata references.
+// Call only when this node's FSM is caught up with the Raft log,
+// otherwise live objects may be swept.
+func (c *Coordinator) GC() error {
+	referenced := c.fsm.ReferencedIDs()
+
+	ids, err := c.store.List()
+	if err != nil {
+		return err
+	}
+
+	for _, id := range ids {
+		if _, ok := referenced[id]; ok {
+			continue
+		}
+		if err := c.store.Delete(id); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
