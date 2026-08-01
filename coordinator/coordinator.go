@@ -52,20 +52,51 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		f, err := c.store.Open(m.ObjectID)
-		if err != nil {
-			http.Error(w, "File not found", http.StatusNotFound)
+		if err == nil {
+			defer f.Close()
+
+			w.Header().Set("Content-Length", strconv.FormatInt(m.Size, 10))
+			if _, err := io.Copy(w, f); err != nil {
+				return
+			}
+
 			return
 		}
-		defer f.Close()
 
 		// http.ServeFile(w, r,)
 		// http.ServeFile(w, r, m.ObjectID)
 
-		w.Header().Set("Content-Length", strconv.FormatInt(m.Size, 10))
-		if _, err := io.Copy(w, f); err != nil {
-			return
+		for _, loc := range m.ReplicaLocations {
+			if loc == c.addr {
+				continue
+			}
+
+			req, err := http.NewRequest(http.MethodGet, loc+"/internal/object/"+m.ObjectID, nil)
+			if err != nil {
+				continue
+			}
+			req.Header.Set("X-Storage-Internal", "true")
+
+			resp, err := c.client.Do(req)
+			if err != nil || resp.StatusCode != 200 {
+				continue
+			}
+
+			rec, err := c.store.Put(resp.Body)
+			if err == nil && rec.ObjectID == m.ObjectID {
+				f, _ := c.store.Open(m.ObjectID)
+				defer f.Close()
+
+				w.Header().Set("Content-Length", strconv.FormatInt(m.Size, 10))
+				if _, err := io.Copy(w, f); err != nil {
+					return
+				}
+				return
+			}
+
 		}
 
+		http.Error(w, "File not found", http.StatusNotFound)
 		return
 	}
 
@@ -294,6 +325,11 @@ func raftToHTTPAddr(raftAddr string) string {
 func (c *Coordinator) Internal() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 
+		if r.Method == http.MethodGet {
+			c.internalGet(w, r)
+			return
+		}
+
 		if r.Method == http.MethodPut {
 			c.internalPut(w, r)
 			return
@@ -306,6 +342,26 @@ func (c *Coordinator) Internal() http.Handler {
 
 		http.Error(w, "Unsupported Method", http.StatusMethodNotAllowed)
 	})
+}
+
+func (c *Coordinator) internalGet(w http.ResponseWriter, r *http.Request) {
+	objectID := r.PathValue("objectID")
+
+	isStorage := r.Header.Get("X-Storage-Internal") == "true"
+	if !isStorage {
+		http.Error(w, "not authorized", http.StatusUnauthorized)
+		return
+	}
+
+	f, err := c.store.Open(objectID)
+	if err != nil {
+		http.Error(w, "not found", 404)
+		return
+	}
+	defer f.Close()
+	io.Copy(w, f)
+	return
+
 }
 
 func (c *Coordinator) internalPut(w http.ResponseWriter, r *http.Request) {
