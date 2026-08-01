@@ -3,80 +3,118 @@ package object
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 )
 
-func GetFromDisk(basePath, key string) (path string, hash objectMeta, err error) {
-	finalPath := filepath.Join(basePath, key)
+type Receipt struct {
+	ObjectID string
+	Size     int64
+	Checksum string
+}
+
+type Store interface {
+	Put(reader io.Reader) (Receipt, error)
+	Open(objectID string) (io.ReadCloser, error)
+	Delete(ObjectID string) error
+	Exists(ObjectID string) bool
+}
+
+type DiskStore struct {
+	basePath string
+}
+
+func NewDiskStore(basePath string) *DiskStore {
+	return &DiskStore{basePath: basePath}
+}
+
+func (d *DiskStore) Open(ObjectID string) (io.ReadCloser, error) {
+	finalPath := d.objectPath(ObjectID)
+
+	file, err := os.Open(finalPath)
+	if err != nil {
+		return nil, err
+	}
+
+	return file, nil
+}
+
+func (d *DiskStore) Put(reader io.Reader) (Receipt, error) {
+
+	objectsDir := filepath.Join(d.basePath, "objects")
+
+	if err := os.MkdirAll(objectsDir, 0755); err != nil {
+		return Receipt{}, err
+	}
+
+	tempFile, err := os.CreateTemp(objectsDir, "object-*")
+	if err != nil {
+		return Receipt{}, err
+	}
+
+	tempPath := tempFile.Name()
+	defer os.Remove(tempPath)
+
+	hash := sha256.New()
+	writer := io.MultiWriter(tempFile, hash)
+
+	size, err := io.Copy(writer, reader)
+	if err != nil {
+		tempFile.Close()
+		return Receipt{}, err
+	}
+
+	if err := tempFile.Sync(); err != nil {
+		tempFile.Close()
+		return Receipt{}, err
+	}
+
+	if err := tempFile.Close(); err != nil {
+		return Receipt{}, err
+	}
+
+	checksum := hex.EncodeToString(hash.Sum(nil))
+	finalPath := filepath.Join(objectsDir, checksum)
+
+	if err := os.Rename(tempPath, finalPath); err != nil {
+		return Receipt{}, err
+	}
+
+	receipt := Receipt{
+		ObjectID: checksum,
+		Checksum: checksum,
+		Size:     size,
+	}
+
+	return receipt, nil
+}
+
+func (d *DiskStore) Delete(ObjectID string) error {
+	finalPath := d.objectPath(ObjectID)
 
 	if _, err := os.Stat(finalPath); err != nil {
-		return "", objectMeta{}, err
-	}
-
-	m, err := readMeta(finalPath)
-	if err != nil {
-		return "", objectMeta{}, err
-	}
-
-	return finalPath, m, err
-}
-
-func SaveToDisk(basePath, key string, body []byte, contentType string) (string, error) {
-
-	if err := os.MkdirAll(basePath, 0755); err != nil {
-		return "", err
-	}
-	dstPath := filepath.Join(basePath, key)
-
-	h := sha256.Sum256(body)
-	hash := hex.EncodeToString(h[:])
-
-	if err := os.WriteFile(dstPath, body, 0644); err != nil {
-		return "", err
-	}
-
-	writeMeta(dstPath, objectMeta{
-		SHA256:      hash,
-		ContentType: contentType,
-	})
-
-	return hash, nil
-}
-
-func DeleteFromDisk(basePath, key string) error {
-	dstPath := filepath.Join(basePath, key)
-
-	if err := os.Remove(dstPath); err != nil {
 		return err
 	}
 
-	deleteMeta(dstPath)
-
-	return nil
+	return os.Remove(finalPath)
 }
 
-type objectMeta struct {
-	SHA256      string `json:"sha256"`
-	ContentType string `json:"content_type"`
-}
-
-func writeMeta(objPath string, m objectMeta) {
-	data, _ := json.Marshal(m)
-	os.WriteFile(objPath+".meta", data, 0644)
-}
-
-func readMeta(objPath string) (objectMeta, error) {
-	data, err := os.ReadFile(objPath + ".meta")
-	if err != nil {
-		return objectMeta{}, err
+func (d *DiskStore) Exists(ObjectID string) bool {
+	finalPath := d.objectPath(ObjectID)
+	if _, err := os.Stat(finalPath); err != nil {
+		return false
 	}
-	var m objectMeta
-	err = json.Unmarshal(data, &m)
-	return m, err
+
+	return true
 }
 
-func deleteMeta(objPath string) {
-	os.Remove(objPath + ".meta")
+func (d *DiskStore) objectPath(ObjectID string) string {
+	return filepath.Join(d.basePath, "objects", ObjectID)
+}
+
+func GetObjectHash(body []byte) string {
+	h := sha256.Sum256(body)
+	hash := hex.EncodeToString(h[:])
+	return hash
 }

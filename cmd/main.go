@@ -3,30 +3,34 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/hashicorp/raft"
 	"github.com/oreoluwa-bs/t5/coordinator"
+	"github.com/oreoluwa-bs/t5/object"
 	"github.com/oreoluwa-bs/t5/raftism"
 )
 
 func main() {
-	addr := flag.String("addr", ":8000", "port")
-	peersStr := flag.String("peers", ":8001,:8002", "list of peers")
+	addr := flag.String("addr", ":8001", "port")
+	raftPeersStr := flag.String("raft-peers", ":9001,:9002", "list of raft peers")
+	peersStr := flag.String("peers", ":8002,:8003", "list of peers")
 	raftPort := flag.String("raft-port", ":9001", "raft transport port")
 	flag.Parse()
 
 	peersList := strings.Split(*peersStr, ",")
+	raftPeersList := strings.Split(*raftPeersStr, ",")
 
-	adr := *addr
-	objFsm := raftism.New("./uploads/" + adr[1:])
+	objFsm := raftism.New()
 	raftConfig := raft.DefaultConfig()
 	raftConfig.LocalID = raft.ServerID("127.0.0.1" + *raftPort)
 
@@ -49,7 +53,7 @@ func main() {
 			{ID: raftConfig.LocalID, Address: raft.ServerAddress("127.0.0.1" + *raftPort)},
 		},
 	}
-	for _, v := range peersList {
+	for _, v := range raftPeersList {
 		raftConfiguration.Servers = append(raftConfiguration.Servers, raft.Server{
 			ID:      raft.ServerID("127.0.0.1" + v),
 			Address: raft.ServerAddress("127.0.0.1" + v),
@@ -66,9 +70,21 @@ func main() {
 		w.Write([]byte("hello"))
 	})
 
-	cord := coordinator.NewCordinator(*addr, objFsm, raftNode)
+	peerListServes := []string{}
+
+	for _, v := range peersList {
+		port, _ := strconv.Atoi(strings.TrimPrefix(v, ":"))
+		httpPeer := fmt.Sprintf("http://127.0.0.1:%d", port)
+		peerListServes = append(peerListServes, httpPeer)
+	}
+
+	adr := *addr
+	basePath := "./uploads/" + adr[1:]
+	objs := object.NewDiskStore(basePath)
+	cord := coordinator.NewCordinator(*addr, objFsm, raftNode, objs, peerListServes)
 
 	mux.Handle("/object/{key}", cord)
+	mux.Handle("/internal/object/{objectID}", cord.Internal())
 
 	s := http.Server{
 		Addr:         *addr,

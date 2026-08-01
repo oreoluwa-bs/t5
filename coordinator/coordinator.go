@@ -15,39 +15,57 @@ import (
 )
 
 type Coordinator struct {
-	addr   string
-	client *http.Client
-	fsm    *raftism.ObjectFSM
-	rft    *raft.Raft
+	addr     string
+	client   *http.Client
+	fsm      *raftism.ObjectFSM
+	rft      *raft.Raft
+	store    object.Store
+	peerHttp []string
 }
 
-func NewCordinator(addr string, fsm *raftism.ObjectFSM, rft *raft.Raft) *Coordinator {
+func NewCordinator(addr string, fsm *raftism.ObjectFSM, rft *raft.Raft, store object.Store, peerHTTP []string) *Coordinator {
 	return &Coordinator{
-		client: &http.Client{Timeout: 10 * time.Second},
-		fsm:    fsm,
-		addr:   addr,
-		rft:    rft,
+		client:   &http.Client{Timeout: 10 * time.Second},
+		fsm:      fsm,
+		addr:     addr,
+		rft:      rft,
+		store:    store,
+		peerHttp: peerHTTP,
 	}
 }
 
 func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	basePath := "./uploads/" + c.addr[1:]
-
 	key := r.PathValue("key")
+	leader, _ := c.rft.LeaderWithID()
+	isLeader := c.rft.State() == raft.Leader
 
 	if r.Method == http.MethodGet {
-		finalPath, m, err := object.GetFromDisk(basePath, key)
-		if err != nil {
+		m, ok := c.fsm.GetMetadata(key)
+		if !ok {
 			http.Error(w, "File not found", http.StatusNotFound)
 			return
 		}
 
-		w.Header().Set("ETag", fmt.Sprintf(`"%s"`, m.SHA256))
+		w.Header().Set("ETag", fmt.Sprintf(`"%s"`, m.Checksum))
 		if m.ContentType != "" {
 			w.Header().Set("Content-Type", m.ContentType)
 		}
 
-		http.ServeFile(w, r, finalPath)
+		f, err := c.store.Open(m.ObjectID)
+		if err != nil {
+			http.Error(w, "File not found", http.StatusNotFound)
+			return
+		}
+		defer f.Close()
+
+		// http.ServeFile(w, r,)
+		// http.ServeFile(w, r, m.ObjectID)
+
+		w.Header().Set("Content-Length", strconv.FormatInt(m.Size, 10))
+		if _, err := io.Copy(w, f); err != nil {
+			return
+		}
+
 		return
 	}
 
@@ -59,24 +77,78 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer r.Body.Close()
 
-		if r.Header.Get("X-Proxy-Forward") == "true" {
-			http.Error(w, "write proxy loop detected", http.StatusServiceUnavailable)
+		if !isLeader {
+			if r.Header.Get("X-Proxy-Forward") == "true" {
+				http.Error(w, "write proxy loop detected", http.StatusServiceUnavailable)
+				return
+			}
+			if leader == "" {
+				http.Error(w, "leader unavailable", http.StatusServiceUnavailable)
+				return
+			}
+
+			c.proxyToLeader(w, r.Method, string(leader), key, body, r.Header.Get("Content-Type"))
+			return
+		}
+
+		rec, err := c.store.Put(bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, "could not upload object", http.StatusInternalServerError)
+			return
+		}
+
+		totalNodes := 1 + len(c.peerHttp)
+		quorum := (totalNodes / 2) + 1
+		successful := 1
+		locations := []string{
+			c.addr,
+		}
+
+		for _, peer := range c.peerHttp {
+			req, err := http.NewRequest(http.MethodPut, peer+"/internal/object/"+rec.ObjectID, bytes.NewReader(body))
+			if err != nil {
+				continue
+			}
+
+			req.Header.Set("X-Storage-Internal", "true")
+
+			resp, err := c.client.Do(req)
+			if err != nil {
+				continue
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+
+			if resp.StatusCode == http.StatusCreated {
+				successful++
+				locations = append(locations, peer)
+			}
+
+		}
+
+		if successful < quorum {
+			http.Error(w, "could not upload object", http.StatusServiceUnavailable)
 			return
 		}
 
 		cmd := raftism.Command{
-			Op:          "put",
-			Key:         key,
-			Body:        body,
-			ContentType: r.Header.Get("Content-Type"),
+			Op:               "put",
+			ObjectID:         rec.ObjectID,
+			ObjectKey:        key,
+			ContentType:      r.Header.Get("Content-Type"),
+			Checksum:         rec.Checksum,
+			Size:             rec.Size,
+			ReplicaLocations: locations,
 		}
 
-		future := c.rft.Apply(raftism.Encode(cmd), 10*time.Second)
+		dcmd, err := raftism.Encode(cmd)
+		if err != nil {
+			http.Error(w, "encoding failed", http.StatusInternalServerError)
+			return
+		}
+
+		future := c.rft.Apply(dcmd, 10*time.Second)
 		if err := future.Error(); err != nil {
-			if leader := c.rft.Leader(); leader != "" {
-				c.proxyToLeader(w, r.Method, string(leader), key, body, r.Header.Get("Content-Type"))
-				return
-			}
 			http.Error(w, "consensus failed", http.StatusServiceUnavailable)
 			return
 		}
@@ -94,25 +166,83 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer r.Body.Close()
 
-		if r.Header.Get("X-Proxy-Forward") == "true" {
-			http.Error(w, "delete proxy loop detected", http.StatusServiceUnavailable)
+		if !isLeader {
+			if r.Header.Get("X-Proxy-Forward") == "true" {
+				http.Error(w, "delete proxy loop detected", http.StatusServiceUnavailable)
+				return
+			}
+			if leader == "" {
+				http.Error(w, "leader unavailable", http.StatusServiceUnavailable)
+				return
+			}
+
+			c.proxyToLeader(w, r.Method, string(leader), key, body, r.Header.Get("Content-Type"))
+			return
+		}
+
+		m, ok := c.fsm.GetMetadata(key)
+		if !ok {
+			http.Error(w, "File not found", http.StatusNotFound)
 			return
 		}
 
 		cmd := raftism.Command{
-			Op:          "delete",
-			Key:         key,
-			Body:        body,
-			ContentType: r.Header.Get("Content-Type"),
+			Op:               "delete",
+			ObjectID:         m.ObjectID,
+			ObjectKey:        key,
+			ContentType:      m.ContentType,
+			Checksum:         m.Checksum,
+			Size:             m.Size,
+			ReplicaLocations: []string{},
 		}
 
-		future := c.rft.Apply(raftism.Encode(cmd), 10*time.Second)
+		dcmd, err := raftism.Encode(cmd)
+		if err != nil {
+			http.Error(w, "encoding failed", http.StatusInternalServerError)
+			return
+		}
+
+		future := c.rft.Apply(dcmd, 10*time.Second)
 		if err := future.Error(); err != nil {
-			if leader := c.rft.Leader(); leader != "" {
-				c.proxyToLeader(w, r.Method, string(leader), key, body, r.Header.Get("Content-Type"))
-				return
-			}
 			http.Error(w, "consensus failed", http.StatusServiceUnavailable)
+			return
+		}
+
+		if err := c.store.Delete(m.ObjectID); err != nil {
+			http.Error(w, "could not delete object", http.StatusInternalServerError)
+			return
+		}
+
+		totalNodes := 1 + len(c.peerHttp)
+		quorum := (totalNodes / 2) + 1
+		successful := 1
+		locations := []string{
+			c.addr,
+		}
+
+		for _, peer := range c.peerHttp {
+			req, err := http.NewRequest(http.MethodDelete, peer+"/internal/object/"+m.ObjectID, bytes.NewReader(body))
+			if err != nil {
+				continue
+			}
+
+			req.Header.Set("X-Storage-Internal", "true")
+
+			resp, err := c.client.Do(req)
+			if err != nil {
+				continue
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+
+			if resp.StatusCode == http.StatusNoContent {
+				successful++
+				locations = append(locations, peer)
+			}
+		}
+
+		if successful < quorum {
+			http.Error(w, "could not upload object", http.StatusServiceUnavailable)
 			return
 		}
 
@@ -165,4 +295,70 @@ func raftToHTTPAddr(raftAddr string) string {
 		return ""
 	}
 	return fmt.Sprintf("http://%s:%d", parts[0], port-1000)
+}
+
+func (c *Coordinator) Internal() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		if r.Method == http.MethodPut {
+			c.internalPut(w, r)
+			return
+		}
+
+		if r.Method == http.MethodDelete {
+			c.InternalDelete(w, r)
+			return
+		}
+
+		http.Error(w, "Unsupported Method", http.StatusMethodNotAllowed)
+	})
+}
+
+func (c *Coordinator) internalPut(w http.ResponseWriter, r *http.Request) {
+	objectID := r.PathValue("objectID")
+
+	isStorage := r.Header.Get("X-Storage-Internal") == "true"
+	if !isStorage {
+		http.Error(w, "not authorized", http.StatusUnauthorized)
+		return
+	}
+
+	rec, err := c.store.Put(r.Body)
+	defer r.Body.Close()
+	if err != nil {
+		http.Error(w, "could not upload object", http.StatusInternalServerError)
+		return
+	}
+
+	if rec.Checksum != objectID {
+		c.store.Delete(rec.ObjectID)
+		http.Error(w, "could not upload object: checksum mismatch", http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusCreated)
+	w.Write([]byte("Object: " + objectID))
+	return
+
+}
+
+func (c *Coordinator) InternalDelete(w http.ResponseWriter, r *http.Request) {
+	objectID := r.PathValue("objectID")
+
+	isStorage := r.Header.Get("X-Storage-Internal") == "true"
+	if !isStorage {
+		http.Error(w, "not authorized", http.StatusUnauthorized)
+		return
+	}
+
+	err := c.store.Delete(objectID)
+	defer r.Body.Close()
+	if err != nil {
+		http.Error(w, "could not delete object", http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+	w.Write([]byte("Object: " + objectID))
+	return
 }
