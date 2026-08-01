@@ -1,9 +1,12 @@
 package coordinator
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -19,12 +22,8 @@ type Coordinator struct {
 }
 
 func NewCordinator(addr string, fsm *raftism.ObjectFSM, rft *raft.Raft) *Coordinator {
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-	}
-
 	return &Coordinator{
-		client: client,
+		client: &http.Client{Timeout: 10 * time.Second},
 		fsm:    fsm,
 		addr:   addr,
 		rft:    rft,
@@ -60,6 +59,11 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer r.Body.Close()
 
+		if r.Header.Get("X-Proxy-Forward") == "true" {
+			http.Error(w, "write proxy loop detected", http.StatusServiceUnavailable)
+			return
+		}
+
 		cmd := raftism.Command{
 			Op:          "put",
 			Key:         key,
@@ -69,7 +73,11 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		future := c.rft.Apply(raftism.Encode(cmd), 10*time.Second)
 		if err := future.Error(); err != nil {
-			http.Error(w, "consesus failed", http.StatusServiceUnavailable)
+			if leader := c.rft.Leader(); leader != "" {
+				c.proxyToLeader(w, r.Method, string(leader), key, body, r.Header.Get("Content-Type"))
+				return
+			}
+			http.Error(w, "consensus failed", http.StatusServiceUnavailable)
 			return
 		}
 
@@ -86,6 +94,11 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer r.Body.Close()
 
+		if r.Header.Get("X-Proxy-Forward") == "true" {
+			http.Error(w, "delete proxy loop detected", http.StatusServiceUnavailable)
+			return
+		}
+
 		cmd := raftism.Command{
 			Op:          "delete",
 			Key:         key,
@@ -95,15 +108,61 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		future := c.rft.Apply(raftism.Encode(cmd), 10*time.Second)
 		if err := future.Error(); err != nil {
-			http.Error(w, "consesus failed", http.StatusServiceUnavailable)
+			if leader := c.rft.Leader(); leader != "" {
+				c.proxyToLeader(w, r.Method, string(leader), key, body, r.Header.Get("Content-Type"))
+				return
+			}
+			http.Error(w, "consensus failed", http.StatusServiceUnavailable)
 			return
 		}
 
 		w.WriteHeader(http.StatusNoContent)
-		w.Write([]byte("Object: " + key))
-
 		return
 	}
 
 	http.Error(w, "Unsupported Method", http.StatusMethodNotAllowed)
+}
+
+func (c *Coordinator) proxyToLeader(w http.ResponseWriter, method, leaderRaft, key string, body []byte, contentType string) {
+	leaderHTTP := raftToHTTPAddr(leaderRaft)
+	if leaderHTTP == "" {
+		http.Error(w, "failed to resolve leader address", http.StatusInternalServerError)
+		return
+	}
+
+	url := fmt.Sprintf("%s/object/%s", leaderHTTP, key)
+	req, err := http.NewRequest(method, url, bytes.NewReader(body))
+	if err != nil {
+		http.Error(w, "proxy request failed", http.StatusInternalServerError)
+		return
+	}
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("X-Proxy-Forward", "true")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		http.Error(w, "failed to reach leader", http.StatusServiceUnavailable)
+		return
+	}
+	defer resp.Body.Close()
+
+	for k, vv := range resp.Header {
+		for _, v := range vv {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
+}
+
+func raftToHTTPAddr(raftAddr string) string {
+	parts := strings.Split(raftAddr, ":")
+	if len(parts) != 2 {
+		return ""
+	}
+	port, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("http://%s:%d", parts[0], port-1000)
 }
