@@ -12,15 +12,51 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hashicorp/raft"
 	"github.com/oreoluwa-bs/t5/coordinator"
+	"github.com/oreoluwa-bs/t5/raftism"
 )
 
 func main() {
 	addr := flag.String("addr", ":8000", "port")
 	peersStr := flag.String("peers", ":8001,:8002", "list of peers")
+	raftPort := flag.String("raft-port", ":9001", "raft transport port")
 	flag.Parse()
 
 	peersList := strings.Split(*peersStr, ",")
+
+	adr := *addr
+	objFsm := raftism.New("./uploads/" + adr[1:])
+	raftConfig := raft.DefaultConfig()
+	raftConfig.LocalID = raft.ServerID("127.0.0.1" + *raftPort)
+
+	raftLogStore := raft.NewInmemStore()
+	raftStableStore := raft.NewInmemStore()
+	raftSnapshotStore := raft.NewInmemSnapshotStore()
+
+	raftTransport, err := raft.NewTCPTransport("127.0.0.1"+*raftPort, nil, 3, time.Second, os.Stderr)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	raftNode, err := raft.NewRaft(raftConfig, objFsm, raftLogStore, raftStableStore, raftSnapshotStore, raftTransport)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	raftConfiguration := raft.Configuration{
+		Servers: []raft.Server{
+			{ID: raftConfig.LocalID, Address: raft.ServerAddress("127.0.0.1" + *raftPort)},
+		},
+	}
+	for _, v := range peersList {
+		raftConfiguration.Servers = append(raftConfiguration.Servers, raft.Server{
+			ID:      raft.ServerID("127.0.0.1" + v),
+			Address: raft.ServerAddress("127.0.0.1" + v),
+		})
+
+	}
+	raftNode.BootstrapCluster(raftConfiguration)
 
 	l := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{}))
 	mux := http.NewServeMux()
@@ -30,7 +66,7 @@ func main() {
 		w.Write([]byte("hello"))
 	})
 
-	cord := coordinator.NewCordinator(*addr, peersList)
+	cord := coordinator.NewCordinator(*addr, objFsm, raftNode)
 
 	mux.Handle("/object/{key}", cord)
 
