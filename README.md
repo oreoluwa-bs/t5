@@ -45,8 +45,3 @@ coordinator/    public API, leader proxying, replication, read repair, GC
 raftism/        metadata FSM (Apply, Snapshot, Restore) + commands
 object/         DiskStore: content-addressed byte storage
 ```
-
-## The story
-
-- `SHORT_ARTICLE.md` — 5 lessons, read in 5 minutes
-- `ARTICLE_DRAFT.md` — the full journey, every bug included
