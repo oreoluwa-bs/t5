@@ -41,6 +41,28 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isLeader := c.rft.State() == raft.Leader
 
 	if r.Method == http.MethodGet {
+		if !isLeader {
+			if r.Header.Get("X-Proxy-Forward") == "true" {
+				http.Error(w, "read proxy loop detected", http.StatusServiceUnavailable)
+				return
+			}
+			if leader == "" {
+				http.Error(w, "leader unavailable", http.StatusServiceUnavailable)
+				return
+			}
+
+			c.proxyToLeader(w, r.Method, string(leader), key, nil, "")
+			return
+		}
+
+		// The leader can be momentarily behind its own commit index.
+		// Barrier appends a no-op entry and waits until it is applied,
+		// guaranteeing every prior committed write is visible.
+		if err := c.rft.Barrier(10 * time.Second).Error(); err != nil {
+			http.Error(w, "consensus failed", http.StatusServiceUnavailable)
+			return
+		}
+
 		m, ok := c.fsm.GetMetadata(key)
 		if !ok {
 			http.Error(w, "File not found", http.StatusNotFound)
